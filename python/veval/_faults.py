@@ -1,4 +1,5 @@
 from __future__ import annotations
+import copy
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -19,7 +20,8 @@ CUSTOM = "custom"
 
 # A malformed output a ReplayFault.malformed fault returns:
 #   "truncated" — the step's recorded output as JSON text, cut in half. Needs an unused recording of the step.
-#   "empty"     — "" for a step whose output is text (the recording holds text), None otherwise.
+#   "empty"     — the empty value of the recorded output's JSON type: "", {}, [], 0, False, or None for a recorded
+#                 None or when there is no recording.
 TRUNCATED = "truncated"
 EMPTY = "empty"
 
@@ -124,25 +126,29 @@ class ReplayFault:
         return self._input
 
     def times(self, count: int) -> ReplayFault:
-        """Fail only the first count matching calls, then serve the recording again."""
+        """A copy that fails only the first count matching calls, then serves the recording again. Like on_call and
+        when_input, it leaves this fault unchanged, so a fault can be a base for others."""
         if not isinstance(count, int) or count < 1:
             raise ValueError("A fault fires at least once.")
-        self._count = count
-        return self
+        result = copy.copy(self)
+        result._count = count
+        return result
 
     def on_call(self, call: int) -> ReplayFault:
-        """Apply from the call-th call of the step (1-based, retries included)."""
+        """A copy that applies from the call-th call of the step (1-based, retries included)."""
         if not isinstance(call, int) or call < 1:
             raise ValueError("Calls are numbered from 1.")
-        self._from_call = call
-        return self
+        result = copy.copy(self)
+        result._from_call = call
+        return result
 
     def when_input(self, input: Any) -> ReplayFault:
-        """Apply only to calls whose input equals this one, compared as replay matches recordings (key order and the
-        step's ignore_input_fields aside)."""
-        self._input = input
-        self._has_input = True
-        return self
+        """A copy that applies only to calls whose input equals this one, compared as replay matches recordings (key
+        order and the step's ignore_input_fields aside)."""
+        result = copy.copy(self)
+        result._input = input
+        result._has_input = True
+        return result
 
     @property
     def description(self) -> str:

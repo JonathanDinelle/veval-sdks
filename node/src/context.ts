@@ -82,6 +82,47 @@ export function isInjectedFault(step: Step): boolean {
   return step.metadata["_source"] === "fault";
 }
 
+/**
+ * Whether replay served this step's error rather than the step running and failing: an injected fault, or a recorded
+ * failure replayed. Both are inputs the test scripted, not failures of the code under test. @internal
+ */
+/** The empty value of a recorded output's JSON type: "", {}, [], 0, false, or null for null or no recording. */
+function emptyOf(output: unknown): unknown {
+  if (typeof output === "string") return "";
+  if (Array.isArray(output)) return [];
+  if (typeof output === "number") return 0;
+  if (typeof output === "boolean") return false;
+  if (output !== null && typeof output === "object") return {};
+  return null;
+}
+
+export function isServedError(step: Step): boolean {
+  return step.status === "error" && (step.metadata["_source"] === "fault" || step.metadata["_source"] === "replay");
+}
+
+/** Step metadata key for the class name of the error a step failed with. */
+const ERROR_TYPE_KEY = "_error_type";
+/** Step metadata key for the HTTP status of the error a step failed with, when it carried one. */
+const HTTP_STATUS_KEY = "_http_status";
+
+/** The HTTP status an error carries: `status` or `statusCode`, or its `response`'s, as HTTP and API clients set them. */
+function httpStatusOf(err: unknown): number | null {
+  if (typeof err !== "object" || err === null) return null;
+  const e = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown; statusCode?: unknown } };
+  for (const value of [e.status, e.statusCode, e.response?.status, e.response?.statusCode]) {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) return value;
+  }
+  return null;
+}
+
+/** Fails the step, keeping what replay needs to describe the failure later: the error's class and HTTP status. */
+function recordFailure(s: Step, err: unknown): void {
+  s.fail(err instanceof Error ? err.message : String(err));
+  if (err instanceof Error) s.metadata[ERROR_TYPE_KEY] = err.constructor?.name || err.name;
+  const status = httpStatusOf(err);
+  if (status !== null) s.metadata[HTTP_STATUS_KEY] = status;
+}
+
 export class VevalExecutionContext {
   readonly traceId: string;
   readonly input: unknown;
@@ -203,8 +244,14 @@ export class VevalExecutionContext {
           failed.input = input;
           failed.type = effectiveType ?? "custom";
           failed.metadata["_source"] = "replay";
-          const error = new RecordedStepError(name, recorded.data.error);
+          const meta = recorded.data.metadata ?? {};
+          const errorType = typeof meta[ERROR_TYPE_KEY] === "string" ? (meta[ERROR_TYPE_KEY] as string) : null;
+          const status = typeof meta[HTTP_STATUS_KEY] === "number" ? (meta[HTTP_STATUS_KEY] as number) : null;
+          const error = new RecordedStepError(name, recorded.data.error, errorType, status);
           failed.fail(error.message);
+          // Kept as recorded, so a snapshot of this replay describes the failure as the original run did.
+          if (errorType !== null) failed.metadata[ERROR_TYPE_KEY] = errorType;
+          if (status !== null) failed.metadata[HTTP_STATUS_KEY] = status;
           this._steps.push(failed);
           throw error;
         }
@@ -236,8 +283,7 @@ export class VevalExecutionContext {
       s.complete(result);
       return result;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      s.fail(msg);
+      recordFailure(s, err);
       throw err;
     }
   }
@@ -329,7 +375,7 @@ export class VevalExecutionContext {
 
     if (fault.kind !== "malformed" && fault.kind !== "returns") {
       const error = fault.createError();
-      s.fail(error instanceof Error ? error.message : String(error));
+      recordFailure(s, error);
       throw error;
     }
 
@@ -348,13 +394,17 @@ export class VevalExecutionContext {
     if (fault.kind === "returns") return fault.value;
     const { recorded } = this.findRecording(name, input, rule);
     const output = recorded?.data.output;
-    if (fault.malformed_output === "empty") return typeof output === "string" ? "" : null;
+    if (fault.malformed_output === "empty") return emptyOf(output);
     if (!recorded)
       throw new Error(
         `Fault on '${name}': there is no unused recording of the step to truncate. Give the value with ReplayFault.returns instead.`
       );
     const text = typeof output === "string" ? output : JSON.stringify(output ?? null);
-    return text.substring(0, Math.floor(text.length / 2));
+    let cut = Math.floor(text.length / 2);
+    // Never split a surrogate pair: half a character isn't a string any JSON parser would see.
+    const code = text.charCodeAt(cut - 1);
+    if (cut > 0 && code >= 0xd800 && code <= 0xdbff) cut--;
+    return text.substring(0, cut);
   }
 
   /**
@@ -373,6 +423,16 @@ export class VevalExecutionContext {
     const actual = ignore.length === 0 ? inputKey(input) : ignoringKey(input, new Set(ignore));
     const match = candidates.find((r) => (ignore.length === 0 ? r.canonicalInput : keyIgnoring(r, ignore)) === actual);
     return { recorded: match ?? candidates[0], exact: match !== undefined };
+  }
+
+  /**
+   * The key two calls of a step share when replay would match them to the same recording: the input with the step's
+   * `ignore_input_fields` dropped, or one key for every call of a name-only step. @internal
+   */
+  attemptKey(name: string, input: unknown): string {
+    const rule = Object.prototype.hasOwnProperty.call(this._stepRules, name) ? this._stepRules[name] : undefined;
+    if (rule?.match_on_name_only) return "";
+    return ignoringKey(input, new Set(rule?.ignore_input_fields ?? []));
   }
 
   /** Whether a diverged call of this step stops a live replay: the step's rule decides, else its type. */
@@ -407,7 +467,12 @@ export class VevalExecutionContext {
     if (fault)
       advice = " Past the fault the agent took a path the recording doesn't cover (a fallback it never called, or a " +
         "call whose input now carries the error), so no recorded output can stand in for it. " +
-        (this._liveModelSteps ? "Record a trace of this path." : "Replay live to run model steps for real, or record a trace of this path.");
+        (this._liveModelSteps
+          ? "Record a trace of this path."
+          : (recordedType === "llm"
+            ? "A mocked model step that receives the fault's error always stops here: its recorded reply answered a " +
+              "prompt without the error. "
+            : "") + "Replay live (live_model_steps) to run model steps for real, or record a trace of this path.");
     const where = fault ? ` after an injected fault (${fault.description})` : "";
     const message =
       `${this._liveModelSteps ? "Live replay" : "Replay"} stopped at step ${position} ('${name}')${where}: ${detail} ` +

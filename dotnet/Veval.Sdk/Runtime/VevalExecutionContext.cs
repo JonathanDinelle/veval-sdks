@@ -123,8 +123,13 @@ public class VevalExecutionContext
                 {
                     var failed = new Step(name, null) { Input = input, Type = effectiveType ?? StepType.Custom };
                     failed.Metadata["_source"] = "replay";
-                    var error = new RecordedStepException(name, recorded.Data.Error);
+                    var errorType = Faults.RecordedErrorType(recorded.Data);
+                    var status = Faults.RecordedHttpStatus(recorded.Data);
+                    var error = new RecordedStepException(name, recorded.Data.Error, errorType, status);
                     failed.Fail(error.Message);
+                    // Kept as recorded, so a snapshot of this replay describes the failure as the original run did.
+                    if (errorType != null) failed.Metadata[Faults.ErrorTypeKey] = errorType;
+                    if (status != null) failed.Metadata[Faults.HttpStatusKey] = status;
                     _steps.Add(failed);
                     throw error;
                 }
@@ -152,7 +157,7 @@ public class VevalExecutionContext
         }
         catch (Exception ex)
         {
-            s.Fail(ex.Message);
+            Faults.RecordFailure(s, ex);
             throw;
         }
     }
@@ -234,7 +239,7 @@ public class VevalExecutionContext
         if (fault.Kind is not (FaultKind.Malformed or FaultKind.Returns))
         {
             var exception = fault.CreateException();
-            step.Fail(exception.Message);
+            Faults.RecordFailure(step, exception);
             throw exception;
         }
 
@@ -272,12 +277,7 @@ public class VevalExecutionContext
         switch (fault.MalformedOutput)
         {
             case MalformedOutput.Empty:
-                // Text when the step returns a string, or returns object and its recording holds text: the same rule
-                // as the Node and Python SDKs, which can only look at the recording.
-                var recordedOutput = FindRecording(name, input, rule, out _)?.Data.Output;
-                var isText = typeof(T) == typeof(string) || (typeof(T) == typeof(object) &&
-                    recordedOutput is string or JsonElement { ValueKind: JsonValueKind.String });
-                return isText ? (T)(object)"" : default!;
+                return EmptyOutput<T>(FindRecording(name, input, rule, out _));
             case MalformedOutput.Truncated:
                 if (!holdsText)
                     throw new InvalidOperationException(
@@ -293,9 +293,57 @@ public class VevalExecutionContext
                     JsonElement { ValueKind: JsonValueKind.String } el => el.GetString() ?? "",
                     var other => JsonSerializer.Serialize(other),
                 };
-                return (T)(object)text.Substring(0, text.Length / 2);
+                var cut = text.Length / 2;
+                // Never split a surrogate pair: half a character isn't a string any JSON parser would see.
+                if (cut > 0 && char.IsHighSurrogate(text[cut - 1])) cut--;
+                return (T)(object)text.Substring(0, cut);
             default:
                 throw new InvalidOperationException($"Fault on '{name}': unknown malformed output.");
+        }
+    }
+
+    /// <summary>
+    /// The empty value of the recorded output's JSON type: <c>""</c>, <c>{}</c>, <c>[]</c>, <c>0</c>, <c>false</c> or
+    /// null. Without a recording, the empty value of <typeparamref name="T"/>: "" for a string, an empty collection, an
+    /// object with no fields set, and null or the default otherwise.
+    /// </summary>
+    private static T EmptyOutput<T>(RecordedStep? recorded)
+    {
+        if (typeof(T) == typeof(string)) return (T)(object)"";
+        string? emptyJson;
+        if (recorded != null)
+        {
+            var output = recorded.Data.Output;
+            var kind = output is JsonElement el ? el.ValueKind
+                : output == null ? JsonValueKind.Null
+                : JsonSerializer.SerializeToElement(output).ValueKind;
+            emptyJson = kind switch
+            {
+                JsonValueKind.String => "\"\"",
+                JsonValueKind.Object => "{}",
+                JsonValueKind.Array => "[]",
+                JsonValueKind.Number => "0",
+                JsonValueKind.True or JsonValueKind.False => "false",
+                _ => null,
+            };
+        }
+        else
+        {
+            var t = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+            emptyJson = t == typeof(object) || t.IsValueType ? null
+                : typeof(System.Collections.IEnumerable).IsAssignableFrom(t) && !typeof(System.Collections.IDictionary).IsAssignableFrom(t) ? "[]"
+                : "{}";
+        }
+        if (emptyJson == null) return default!;
+        if (typeof(T) == typeof(object))
+            return emptyJson == "\"\"" ? (T)(object)"" : (T)(object)JsonDocument.Parse(emptyJson).RootElement.Clone();
+        try
+        {
+            return JsonSerializer.Deserialize<T>(emptyJson)!;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return default!;
         }
     }
 
@@ -382,6 +430,20 @@ public class VevalExecutionContext
         return SnapshotValues.Canonicalize(input, ignore);
     }
 
+    /// <summary>
+    /// The key two calls of a step share when replay would match them to the same recording: the input with the step's
+    /// <see cref="ReplayStepRule.IgnoreInputFields"/> dropped, or one key for every call of a name-only step.
+    /// </summary>
+    internal string AttemptKey(string name, object? input)
+    {
+        _stepRules.TryGetValue(name, out var rule);
+        if (rule?.MatchOnNameOnly == true) return "";
+        var ignore = rule?.IgnoreInputFields is { Count: > 0 } fields
+            ? fields.OrderBy(f => f, StringComparer.Ordinal).ToArray()
+            : Array.Empty<string>();
+        return IgnoringKey(input, ignore);
+    }
+
     /// <summary>Whether a diverged call of this step stops a live replay: the step's rule decides, else its type.</summary>
     private bool StopsOnDivergence(ReplayStepRule? rule, string? recordedType) =>
         rule?.OnDivergence is { } policy
@@ -407,7 +469,13 @@ public class VevalExecutionContext
         var advice = fault != null
             ? " Past the fault the agent took a path the recording doesn't cover (a fallback it never called, or a " +
               "call whose input now carries the error), so no recorded output can stand in for it. " +
-              (_liveModelSteps ? "Record a trace of this path." : "Replay live to run model steps for real, or record a trace of this path.")
+              (_liveModelSteps
+                  ? "Record a trace of this path."
+                  : (recordedType == StepType.Llm
+                      ? "A mocked model step that receives the fault's error always stops here: its recorded reply " +
+                        "answered a prompt without the error. "
+                      : "") +
+                    "Replay live (LiveModelSteps) to run model steps for real, or record a trace of this path.")
             : diverged
             ? " If the model took a different path, record that path. If your code changed how the step is called, " +
               "re-record, or replay mocked to test this change. If this input doesn't affect the step's output, " +

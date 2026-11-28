@@ -15,8 +15,10 @@ export type FaultKind =
 
 /**
  * A malformed output a `ReplayFault.malformed` fault returns.
- * - `truncated`: the step's recorded output as JSON text, cut in half. Needs an unused recording of the step.
- * - `empty`: `""` for a step whose output is text (the recording holds text), `null` otherwise.
+ * - `truncated`: the step's recorded output as JSON text, cut in half (never inside a character). Needs an unused
+ *   recording of the step.
+ * - `empty`: the empty value of the recorded output's JSON type: `""`, `{}`, `[]`, `0`, `false`, or `null` for a
+ *   recorded null or when there is no recording.
  */
 export type MalformedOutput = "truncated" | "empty";
 
@@ -122,28 +124,38 @@ export class ReplayFault {
     return this._input;
   }
 
-  /** Fail only the first `count` matching calls, then serve the recording again. */
-  times(count: number): this {
+  /**
+   * A copy that fails only the first `count` matching calls, then serves the recording again. Like `onCall` and
+   * `whenInput`, it leaves this fault unchanged, so a fault can be a base for others.
+   */
+  times(count: number): ReplayFault {
     if (!Number.isInteger(count) || count < 1) throw new RangeError("A fault fires at least once.");
-    this._count = count;
-    return this;
+    const copy = this.copy();
+    copy._count = count;
+    return copy;
   }
 
-  /** Apply from the `call`-th call of the step (1-based, retries included). */
-  onCall(call: number): this {
+  /** A copy that applies from the `call`-th call of the step (1-based, retries included). */
+  onCall(call: number): ReplayFault {
     if (!Number.isInteger(call) || call < 1) throw new RangeError("Calls are numbered from 1.");
-    this._fromCall = call;
-    return this;
+    const copy = this.copy();
+    copy._fromCall = call;
+    return copy;
   }
 
   /**
-   * Apply only to calls whose input equals this one, compared as replay matches recordings (key order and the step's
-   * `ignore_input_fields` aside).
+   * A copy that applies only to calls whose input equals this one, compared as replay matches recordings (key order
+   * and the step's `ignore_input_fields` aside).
    */
-  whenInput(input: unknown): this {
-    this._input = input;
-    this._hasInput = true;
-    return this;
+  whenInput(input: unknown): ReplayFault {
+    const copy = this.copy();
+    copy._input = input;
+    copy._hasInput = true;
+    return copy;
+  }
+
+  private copy(): ReplayFault {
+    return Object.assign(Object.create(ReplayFault.prototype) as ReplayFault, this);
   }
 
   /** A short label, e.g. `Timeout on 'search_flights'` or `HTTP 503 on 'book_hotel' (first 2 calls)`. */

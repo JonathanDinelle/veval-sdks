@@ -47,7 +47,7 @@ async function caughtFrom(fault: ReplayFault): Promise<unknown> {
 test("timeout on the first call, retry recovers: passes", async () => {
   const result = await sdk().replayAsync(trace(), agent(2), {
     ...mocked(ReplayFault.timeout("search_flights").times(1)),
-    assertions: [TraceAssert.maxAttempts("search_flights", 1), TraceAssert.noErrors()],
+    assertions: [TraceAssert.maxAttempts("search_flights", 2), TraceAssert.noErrors()],
   });
 
   assert.equal(result.outcome, "passed", result.failures.join("; "));
@@ -130,6 +130,8 @@ test("after a fault, a model call whose input carries the error is inconclusive 
   assert.equal(result.inconclusive!.step_name, "summarize");
   assert.equal(result.inconclusive!.reason, "after_fault");
   assert.match(result.inconclusive!.message, /its input matches no unused recording of 'summarize'/);
+  assert.match(result.inconclusive!.message, /A mocked model step that receives the fault.s error always stops here/);
+  assert.match(result.inconclusive!.message, /Replay live \(live_model_steps\)/);
 });
 
 test("live replay: the model step after a fault runs live", async () => {
@@ -174,7 +176,7 @@ test("truncated output is half the recorded JSON, then the guard retries", async
     }
   }, {
     ...mocked(ReplayFault.malformed("search_flights", "truncated").times(1)),
-    assertions: [TraceAssert.maxAttempts("search_flights", 1), TraceAssert.noErrors()],
+    assertions: [TraceAssert.maxAttempts("search_flights", 2), TraceAssert.noErrors()],
   });
 
   assert.equal(result.outcome, "passed", result.failures.join("; "));
@@ -194,16 +196,34 @@ test("empty and returned outputs", async () => {
   assert.deepEqual(seen, ["", 42]);
 });
 
-test("empty on a step whose recording isn't text is null", async () => {
+test("empty is the empty value of the recorded JSON type, and null without a recording", async () => {
   const t = trace();
   t.steps[0].output = ["AF123"];
-  let seen: unknown = "unset";
+  t.steps[1].output = { text: "Found AF123" };
+  const seen: unknown[] = [];
   await sdk().replayAsync(t, async (ctx) => {
-    seen = await ctx.trackStepAsync("search_flights", "Paris", async () => ["live"]);
+    seen.push(await ctx.trackStepAsync("search_flights", "Paris", async () => ["live"]));
+    seen.push(await ctx.trackStepAsync("summarize", "x", async () => ({ text: "live" })));
+    seen.push(await ctx.trackStepAsync("unrecorded", "q", async () => "live"));
     return "";
-  }, mocked(ReplayFault.malformed("search_flights", "empty")));
+  }, mocked(
+    ReplayFault.malformed("search_flights", "empty"),
+    ReplayFault.malformed("summarize", "empty"),
+    ReplayFault.malformed("unrecorded", "empty")));
 
-  assert.equal(seen, null);
+  assert.deepEqual(seen, [[], {}, null]);
+});
+
+test("truncated never splits a character", async () => {
+  const t = trace();
+  t.steps[0].output = "a\u{1F600}b"; // 4 UTF-16 units: the half-way cut falls inside the emoji
+  let seen: unknown;
+  await sdk().replayAsync(t, async (ctx) => {
+    seen = await ctx.trackStepAsync("search_flights", "Paris", async () => "live");
+    return "";
+  }, mocked(ReplayFault.malformed("search_flights", "truncated")));
+
+  assert.equal(seen, "a");
 });
 
 test("an every-call fault still fails on recordings before the faulted step", async () => {
@@ -259,7 +279,93 @@ test("maxAttempts: too many retries fail", async () => {
     assertions: [TraceAssert.maxAttempts("search_flights", 2)],
   });
 
-  assert.deepEqual(result.failures, ["MaxAttempts: expected at most 2 call(s) of 'search_flights' after its first failure, got 3"]);
+  assert.deepEqual(result.failures, ["MaxAttempts: expected at most 2 attempt(s) of 'search_flights' (its first failed call and retries with the same input), got 4"]);
+});
+
+test("maxAttempts counts only retries with the failed call's input", async () => {
+  // Three searches for different cities; the first fails once and is retried once.
+  const t: TraceData = {
+    ...trace(),
+    steps: [
+      recorded("search_flights", "Paris", "AF123", "tool"),
+      recorded("search_flights", "Rome", "AZ1", "tool"),
+      recorded("search_flights", "Oslo", "SK2", "tool"),
+    ],
+  };
+  const result = await sdk().replayAsync(t, async (ctx) => {
+    for (const city of ["Paris", "Rome", "Oslo"]) {
+      try { await ctx.trackStepAsync("search_flights", city, async () => "live"); }
+      catch { await ctx.trackStepAsync("search_flights", city, async () => "live"); }
+    }
+    return "done";
+  }, {
+    ...mocked(ReplayFault.timeout("search_flights").times(1)),
+    assertions: [TraceAssert.maxAttempts("search_flights", 2)],
+  });
+
+  assert.equal(result.outcome, "passed", result.failures.join("; "));
+});
+
+test("maxAttempts below 1 throws", () => {
+  assert.throws(() => TraceAssert.maxAttempts("search_flights", 0), RangeError);
+});
+
+test("builders return copies, so a base fault is not reconfigured", () => {
+  const base = ReplayFault.httpError("book", 503);
+  const once = base.times(1);
+  const thrice = base.times(3).onCall(2).whenInput("x");
+
+  assert.equal(base.count, null);
+  assert.equal(base.from_call, 1);
+  assert.equal(base.has_input, false);
+  assert.equal(once.count, 1);
+  assert.equal(once.has_input, false);
+  assert.equal(thrice.count, 3);
+  assert.equal(thrice.from_call, 2);
+  assert.equal(thrice.input, "x");
+  assert.ok(thrice instanceof ReplayFault);
+  assert.equal(thrice.description, "HTTP 503 on 'book' (first 3 calls, from call 2, matching input)");
+});
+
+test("a recorded failure carries the recorded type and status", async () => {
+  const t = trace();
+  t.steps.unshift({
+    ...recorded("search_flights", "Paris", null, "tool"), status: "error", error: "rate limited",
+    metadata: { _error_type: "RateLimitError", _http_status: 429 },
+  });
+
+  let first: RecordedStepError | undefined;
+  const result = await sdk().replayAsync(t, async (ctx) => {
+    let flights: string;
+    try { flights = await ctx.trackStepAsync("search_flights", "Paris", async () => "live"); }
+    catch (err) {
+      first = err as RecordedStepError;
+      flights = await ctx.trackStepAsync("search_flights", "Paris", async () => "live");
+    }
+    return ctx.trackStepAsync("summarize", `flights: ${flights}`, async () => "live");
+  }, { mock_llm_responses: true, assertions: [] });
+
+  assert.equal(result.outcome, "passed", result.failures.join("; "));
+  assert.equal(first!.recorded_error_type, "RateLimitError");
+  assert.equal(first!.recorded_status, 429);
+  assert.equal(first!.message, "Step 'search_flights' failed in the recorded run with RateLimitError (HTTP 429): rate limited");
+  assert.equal(result.replayed_context!.steps[0].metadata["_http_status"], 429);
+});
+
+test("a failed step records its error type and HTTP status", async () => {
+  class ApiError extends Error {
+    constructor(readonly status: number) { super("unavailable"); }
+  }
+  const ctx = new VevalExecutionContext("tr", null);
+  await assert.rejects(ctx.trackStepAsync("fetch", "x", async () => { throw new ApiError(503); }));
+  assert.equal(ctx.steps[0].metadata["_error_type"], "ApiError");
+  assert.equal(ctx.steps[0].metadata["_http_status"], 503);
+});
+
+test("noErrors still counts a step that ran and failed", async () => {
+  const ctx = new VevalExecutionContext("tr", null);
+  await ctx.trackStepAsync("format", "x", async () => { throw new Error("bug"); }).catch(() => undefined);
+  assert.match((await TraceAssert.noErrors().evaluate(ctx))!, /format/);
 });
 
 test("maxAttempts: a step that never failed fails", async () => {
@@ -298,7 +404,7 @@ test("a recorded failure replays as a failure, so the retry gets the next record
       flights = await ctx.trackStepAsync("search_flights", "Paris", async () => "live");
     }
     return ctx.trackStepAsync("summarize", `flights: ${flights}`, async () => "live");
-  }, { mock_llm_responses: true, assertions: [TraceAssert.maxAttempts("search_flights", 1)] });
+  }, { mock_llm_responses: true, assertions: [TraceAssert.maxAttempts("search_flights", 2), TraceAssert.noErrors()] });
 
   assert.equal(result.outcome, "passed", result.failures.join("; "));
   assert.ok(first instanceof RecordedStepError);
@@ -353,7 +459,7 @@ test("an agent that throws before the faulted step reports only the exception", 
 
 test("scenario: faults apply to trace-backed items and are reported", async () => {
   const result = await testSdk().withReplay(trace()).runScenarioAsync("travel", agent(1),
-    [TraceAssert.maxAttempts("search_flights", 1)],
+    [TraceAssert.maxAttempts("search_flights", 2)],
     [{ name: "recovers", trace_id: "tr_faults", assertions: [] }],
     { faults: [ReplayFault.timeout("search_flights").times(1)] });
 

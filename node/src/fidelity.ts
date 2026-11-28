@@ -91,19 +91,38 @@ export class ReplayStoppedError extends Error {
 
 /**
  * Thrown from a step when replay serves a recording of that step that failed in the recorded run, so the agent's retry
- * or fallback runs as it did then. It carries the recorded error message, not the original error's class: code that
- * only catches a specific error type won't catch it.
+ * or fallback runs as it did then. It is not the original error's class, so code that only catches a specific error
+ * type won't catch it; it carries what the recording kept about the failure instead: the message, the error's class
+ * name (`recorded_error_type`) and its HTTP status (`recorded_status`), so a retry policy can classify it. To throw a
+ * real error type at a step, use `ReplayFault.throw`.
  */
 export class RecordedStepError extends Error {
   readonly step_name: string;
   /** The error the recorded step failed with, or null when the recording didn't keep one. */
   readonly recorded_error: string | null;
+  /**
+   * The class name of the error the recorded step failed with, e.g. `RateLimitError`; null for a trace recorded
+   * before SDKs kept it.
+   */
+  readonly recorded_error_type: string | null;
+  /** The HTTP status the recorded failure carried (e.g. 429 or 503), or null when it carried none. */
+  readonly recorded_status: number | null;
 
-  constructor(stepName: string, recordedError: string | null) {
-    super(`Step '${stepName}' failed in the recorded run: ${recordedError ?? "no error message recorded"}`);
+  constructor(
+    stepName: string, recordedError: string | null, recordedErrorType: string | null = null,
+    recordedStatus: number | null = null
+  ) {
+    const cause =
+      recordedErrorType && recordedStatus !== null ? ` with ${recordedErrorType} (HTTP ${recordedStatus})`
+      : recordedErrorType ? ` with ${recordedErrorType}`
+      : recordedStatus !== null ? ` with HTTP ${recordedStatus}`
+      : "";
+    super(`Step '${stepName}' failed in the recorded run${cause}: ${recordedError ?? "no error message recorded"}`);
     this.name = "RecordedStepError";
     this.step_name = stepName;
     this.recorded_error = recordedError;
+    this.recorded_error_type = recordedErrorType;
+    this.recorded_status = recordedStatus;
   }
 }
 

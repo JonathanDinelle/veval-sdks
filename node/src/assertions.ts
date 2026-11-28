@@ -1,5 +1,5 @@
 import { Step } from "./step";
-import { VevalExecutionContext, isInjectedFault } from "./context";
+import { VevalExecutionContext, isInjectedFault, isServedError } from "./context";
 import { SnapshotComparer, SnapshotData, SnapshotOptions } from "./snapshots";
 
 export interface ITraceAssertion {
@@ -56,13 +56,14 @@ export const TraceAssert = {
   },
 
   /**
-   * Fails when the step was called more than `max` times after its first failed call: an error, or an injected fault
-   * (`ReplayOptions.faults`), malformed outputs included. With a fault that fails the first call,
-   * `maxAttempts("search", 2)` allows two retries. A step that never failed fails the assertion, since there were no
-   * attempts to count.
+   * Fails when the step was attempted more than `max` times in total, counting its first failed call (an error, or an
+   * injected fault from `ReplayOptions.faults`, malformed outputs included) and every later call with the same input,
+   * compared as replay matches recordings (key order and the step's `ignore_input_fields` aside). Calls with other
+   * inputs are separate calls, not retries. `maxAttempts("search", 2)` allows the failed call and one retry. A step
+   * that never failed fails the assertion, since there were no attempts to count.
    */
   maxAttempts(stepName: string, max: number): ITraceAssertion {
-    if (!(max >= 0)) throw new RangeError("maxAttempts can't be negative.");
+    if (!(max >= 1)) throw new RangeError("maxAttempts counts the failed call, so it is at least 1.");
     return {
       async evaluate(ctx) {
         const calls = flattenSteps(ctx.steps).filter((s) => s.name === stepName);
@@ -71,9 +72,11 @@ export const TraceAssert = {
           return calls.length === 0
             ? `MaxAttempts: '${stepName}' was never called`
             : `MaxAttempts: '${stepName}' never failed in ${calls.length} call(s), so there were no attempts to count`;
-        const attempts = calls.length - firstFailure - 1;
+        const key = ctx.attemptKey(stepName, calls[firstFailure].input);
+        const attempts = calls.slice(firstFailure).filter((s) => ctx.attemptKey(stepName, s.input) === key).length;
         return attempts > max
-          ? `MaxAttempts: expected at most ${max} call(s) of '${stepName}' after its first failure, got ${attempts}`
+          ? `MaxAttempts: expected at most ${max} attempt(s) of '${stepName}' (its first failed call and retries ` +
+            `with the same input), got ${attempts}`
           : null;
       },
     };
@@ -82,8 +85,9 @@ export const TraceAssert = {
   noErrors(): ITraceAssertion {
     return {
       async evaluate(ctx) {
-        // An injected fault is the test's doing, not the agent's.
-        const errors = flattenSteps(ctx.steps).filter((s) => s.status === "error" && !isInjectedFault(s));
+        // An error replay served (an injected fault, or a recorded failure replayed) is the test's input, not a
+        // failure of the code under test.
+        const errors = flattenSteps(ctx.steps).filter((s) => s.status === "error" && !isServedError(s));
         return errors.length > 0
           ? `NoErrors: found ${errors.length} step(s) with error status: ${errors.map((s) => s.name).join(", ")}`
           : null;
