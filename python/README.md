@@ -153,7 +153,7 @@ replay = sdk.replay(trace, my_agent, ReplayOptions(
 ))
 ```
 
-A step that failed in the recorded run fails again in the replay (`RecordedStepError`, with the recorded error message), so a recorded retry replays as it happened. A fault that never fires fails the replay, and `replay.faults` says how many times each fired. After a fault, a mocked replay serves only calls that still match their recording; any other call stops it as inconclusive (reason `"after_fault"`). `ReplayFault.returns(step, value)` serves a value of your choice. A fault replaces the whole step, so it tests code around the step; if your retry catches your client's exception type (e.g. `anthropic.RateLimitError`), inject that type with `ReplayFault.throw`. Scenarios take faults too: `ScenarioOptions(faults=...)` and `ScenarioItem(faults=...)`.
+A step that failed in the recorded run fails again in the replay (`RecordedStepError`, with the recorded error message, `recorded_error_type` and `recorded_status`), so a recorded retry replays as it happened; `no_errors` ignores it. Fault builders (`times`, `on_call`, `when_input`) return a new fault. A fault that never fires fails the replay, and `replay.faults` says how many times each fired. After a fault, a mocked replay serves only calls that still match their recording; any other call stops it as inconclusive (reason `"after_fault"`). `ReplayFault.returns(step, value)` serves a value of your choice. A fault replaces the whole step, so it tests code around the step; if your retry catches your client's exception type (e.g. `anthropic.RateLimitError`), inject that type with `ReplayFault.throw`. Scenarios take faults too: `ScenarioOptions(faults=...)` and `ScenarioItem(faults=...)`.
 
 Store a known-good run — every step with its input and output — and detect when a new run drifts from it: a changed prompt or tool argument, a step added, dropped, repeated, or reordered:
 
@@ -215,14 +215,14 @@ output = asyncio.run(sdk.run_async("my-agent", my_agent, input="test input"))
 
 | Assertion | Description |
 |---|---|
-| `no_errors()` | All steps must succeed (injected faults aside) |
+| `no_errors()` | All steps that ran must succeed (errors replay served, injected or recorded, aside) |
 | `max_steps(n)` | Total step count must not exceed `n` |
 | `step_exists(name)` | A step with this name must appear |
 | `max_cost(usd)` | Total cost must not exceed `usd` |
 | `max_duration(ms)` | Total step duration must not exceed `ms` |
 | `output_contains(text)` | At least one step output must contain `text` |
 | `tool_called(name)` | A tool step with this name must appear |
-| `max_attempts(name, n)` | At most `n` calls of the step after its first failure (an error or an injected fault) |
+| `max_attempts(name, n)` | At most `n` attempts of the step in total: its first failure (an error or an injected fault) and later calls with the same input |
 
 Custom assertions implement `async ITraceAssertion.evaluate_async(ctx) -> Optional[str]` — return `None` to pass or an error string to fail.
 

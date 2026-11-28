@@ -53,7 +53,7 @@ public class FaultInjectionTests
     public async Task Timeout_FirstCall_RetryRecovers_Passes()
     {
         var options = Mocked(ReplayFault.Timeout("search_flights").Times(1));
-        options.Assertions = new[] { TraceAssert.MaxAttempts("search_flights", 1), TraceAssert.NoErrors() };
+        options.Assertions = new[] { TraceAssert.MaxAttempts("search_flights", 2), TraceAssert.NoErrors() };
 
         var result = await Sdk().ReplayAsync(Trace(), Agent(retries: 2), options);
 
@@ -160,7 +160,9 @@ public class FaultInjectionTests
         result.Outcome.Should().Be(ReplayOutcome.Inconclusive);
         result.Inconclusive!.StepName.Should().Be("summarize");
         result.Inconclusive.Reason.Should().Be(ReplayStopReason.AfterFault);
-        result.Inconclusive.Message.Should().Contain("its input matches no unused recording of 'summarize'");
+        result.Inconclusive.Message.Should().Contain("its input matches no unused recording of 'summarize'")
+            .And.Contain("A mocked model step that receives the fault's error always stops here")
+            .And.Contain("Replay live (LiveModelSteps)");
     }
 
     [Fact]
@@ -233,7 +235,7 @@ public class FaultInjectionTests
         {
             MockLlmResponses = true,
             Faults = { ReplayFault.Malformed("search_flights", MalformedOutput.Truncated).Times(1) },
-            Assertions = new[] { TraceAssert.MaxAttempts("search_flights", 1), TraceAssert.NoErrors() },
+            Assertions = new[] { TraceAssert.MaxAttempts("search_flights", 2), TraceAssert.NoErrors() },
         });
 
         result.Outcome.Should().Be(ReplayOutcome.Passed, string.Join("; ", result.Failures));
@@ -262,18 +264,66 @@ public class FaultInjectionTests
     }
 
     [Fact]
-    public async Task Malformed_EmptyOnATypedStep_IsTheDefault()
+    public async Task Malformed_Empty_IsTheEmptyValueOfTheRecordedJsonType()
     {
         var trace = Trace();
         trace.Steps[0].Output = new List<string> { "AF123" };
-        List<string>? seen = new();
+        trace.Steps[1].Output = new Dictionary<string, object> { ["text"] = "Found AF123" };
+        List<string>? list = null;
+        object? obj = null;
         await Sdk().ReplayAsync(trace, async ctx =>
         {
-            seen = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult(new List<string>()));
+            list = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult(new List<string> { "live" }));
+            obj = await ctx.TrackStepAsync<object>("summarize", "x", () => Task.FromResult<object>("live"));
             return "";
-        }, Mocked(ReplayFault.Malformed("search_flights", MalformedOutput.Empty)));
+        }, Mocked(
+            ReplayFault.Malformed("search_flights", MalformedOutput.Empty),
+            ReplayFault.Malformed("summarize", MalformedOutput.Empty)));
 
-        seen.Should().BeNull();
+        list.Should().NotBeNull().And.BeEmpty();
+        obj.Should().BeOfType<System.Text.Json.JsonElement>()
+            .Which.GetRawText().Should().Be("{}");
+    }
+
+    [Fact]
+    public async Task Malformed_Empty_WithoutARecording_IsTheEmptyValueOfTheReturnType()
+    {
+        List<string>? list = null;
+        string? text = null;
+        object? obj = "unset";
+        int number = -1;
+        await Sdk().ReplayAsync(Trace(), async ctx =>
+        {
+            list = await ctx.TrackStepAsync("unrecorded_list", "q", () => Task.FromResult(new List<string> { "live" }));
+            text = await ctx.TrackStepAsync("unrecorded_text", "q", () => Task.FromResult("live"));
+            obj = await ctx.TrackStepAsync<object>("unrecorded_object", "q", () => Task.FromResult<object>("live"));
+            number = await ctx.TrackStepAsync("unrecorded_number", "q", () => Task.FromResult(7));
+            return "";
+        }, Mocked(
+            ReplayFault.Malformed("unrecorded_list", MalformedOutput.Empty),
+            ReplayFault.Malformed("unrecorded_text", MalformedOutput.Empty),
+            ReplayFault.Malformed("unrecorded_object", MalformedOutput.Empty),
+            ReplayFault.Malformed("unrecorded_number", MalformedOutput.Empty)));
+
+        list.Should().NotBeNull().And.BeEmpty();
+        text.Should().Be("");
+        obj.Should().BeNull();
+        number.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Malformed_Truncated_NeverSplitsACharacter()
+    {
+        var trace = Trace();
+        trace.Steps[0].Output = "a\U0001F600b"; // 4 UTF-16 units: the half-way cut falls inside the emoji
+        string? seen = null;
+        await Sdk().ReplayAsync(trace, async ctx =>
+        {
+            seen = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult("live"));
+            return "";
+        }, Mocked(ReplayFault.Malformed("search_flights", MalformedOutput.Truncated)));
+
+        seen.Should().Be("a");
     }
 
     [Fact]
@@ -355,7 +405,63 @@ public class FaultInjectionTests
         var result = await Sdk().ReplayAsync(Trace(), Agent(retries: 5), options);
 
         result.Failures.Should().ContainSingle().Which.Should()
-            .Be("MaxAttempts: expected at most 2 call(s) of 'search_flights' after its first failure, got 3");
+            .Be("MaxAttempts: expected at most 2 attempt(s) of 'search_flights' (its first failed call and retries with the same input), got 4");
+    }
+
+    [Fact]
+    public async Task MaxAttempts_CountsOnlyRetriesWithTheFailedCallsInput()
+    {
+        // Three searches for different cities; the first fails once and is retried once.
+        var trace = new TraceData
+        {
+            TraceId = "tr_cities", AgentName = "travel", Status = "success",
+            Steps = new List<StepData>
+            {
+                Recorded("search_flights", "tool", "Paris", "AF123"),
+                Recorded("search_flights", "tool", "Rome", "AZ1"),
+                Recorded("search_flights", "tool", "Oslo", "SK2"),
+            },
+        };
+        var result = await Sdk().ReplayAsync(trace, async ctx =>
+        {
+            foreach (var city in new[] { "Paris", "Rome", "Oslo" })
+            {
+                try { await ctx.TrackStepAsync("search_flights", city, () => Task.FromResult("live")); }
+                catch (Exception) { await ctx.TrackStepAsync("search_flights", city, () => Task.FromResult("live")); }
+            }
+            return "done";
+        }, new ReplayOptions
+        {
+            MockLlmResponses = true,
+            Faults = { ReplayFault.Timeout("search_flights").Times(1) },
+            Assertions = [TraceAssert.MaxAttempts("search_flights", 2)],
+        });
+
+        result.Outcome.Should().Be(ReplayOutcome.Passed, string.Join("; ", result.Failures));
+    }
+
+    [Fact]
+    public void MaxAttempts_BelowOne_Throws()
+    {
+        FluentActions.Invoking(() => TraceAssert.MaxAttempts("search_flights", 0))
+            .Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Fact]
+    public void Builders_ReturnCopies_SoABaseFaultIsNotReconfigured()
+    {
+        var base_ = ReplayFault.HttpError("book", 503);
+        var once = base_.Times(1);
+        var thrice = base_.Times(3).OnCall(2).WhenInput("x");
+
+        base_.Count.Should().BeNull();
+        base_.FromCall.Should().Be(1);
+        base_.HasInput.Should().BeFalse();
+        once.Count.Should().Be(1);
+        once.HasInput.Should().BeFalse();
+        thrice.Count.Should().Be(3);
+        thrice.FromCall.Should().Be(2);
+        thrice.Input.Should().Be("x");
     }
 
     [Fact]
@@ -408,13 +514,72 @@ public class FaultInjectionTests
                 flights = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult("live"));
             }
             return await ctx.TrackStepAsync("summarize", $"flights: {flights}", () => Task.FromResult("live"));
-        }, new ReplayOptions { MockLlmResponses = true, Assertions = [TraceAssert.MaxAttempts("search_flights", 1)] });
+        }, new ReplayOptions
+        {
+            MockLlmResponses = true,
+            // The served failure is the recording's, not the code under test's, so NoErrors still passes.
+            Assertions = [TraceAssert.MaxAttempts("search_flights", 2), TraceAssert.NoErrors()],
+        });
 
         result.Outcome.Should().Be(ReplayOutcome.Passed, string.Join("; ", result.Failures));
         first.Should().BeOfType<RecordedStepException>()
             .Which.Message.Should().Be("Step 'search_flights' failed in the recorded run: 429 rate limited");
         result.ReplayedContext!.Steps.Select(s => s.Status).Should().Equal("error", "success", "success");
         result.Fidelity!.Unused.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task RecordedFailure_CarriesTheRecordedTypeAndStatus()
+    {
+        var trace = Trace();
+        trace.Steps.Insert(0, Recorded("search_flights", "tool", "Paris", null));
+        trace.Steps[0].Status = "error";
+        trace.Steps[0].Error = "rate limited";
+        // As the trace comes back from the API: metadata values are JSON.
+        trace.Steps[0].Metadata = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object>>(
+            """{"_error_type":"AnthropicRateLimitException","_http_status":429}""")!;
+
+        RecordedStepException? first = null;
+        var result = await Sdk().ReplayAsync(trace, async ctx =>
+        {
+            string flights;
+            try { flights = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult("live")); }
+            catch (RecordedStepException ex)
+            {
+                first = ex;
+                flights = await ctx.TrackStepAsync("search_flights", "Paris", () => Task.FromResult("live"));
+            }
+            return await ctx.TrackStepAsync("summarize", $"flights: {flights}", () => Task.FromResult("live"));
+        }, new ReplayOptions { MockLlmResponses = true });
+
+        result.Outcome.Should().Be(ReplayOutcome.Passed, string.Join("; ", result.Failures));
+        first!.RecordedErrorType.Should().Be("AnthropicRateLimitException");
+        first.RecordedStatusCode.Should().Be(429);
+        first.Message.Should().Be(
+            "Step 'search_flights' failed in the recorded run with AnthropicRateLimitException (HTTP 429): rate limited");
+        result.ReplayedContext!.Steps[0].Metadata["_http_status"].Should().Be(429);
+    }
+
+    [Fact]
+    public async Task AFailedStep_RecordsItsExceptionTypeAndHttpStatus()
+    {
+        var ctx = new VevalExecutionContext("tr", null);
+        var act = () => ctx.TrackStepAsync<string>("fetch", "x",
+            () => throw new HttpRequestException("unavailable", null, HttpStatusCode.ServiceUnavailable));
+
+        await act.Should().ThrowAsync<HttpRequestException>();
+        ctx.Steps[0].Metadata["_error_type"].Should().Be("HttpRequestException");
+        ctx.Steps[0].Metadata["_http_status"].Should().Be(503);
+    }
+
+    [Fact]
+    public async Task NoErrors_StillCountsAStepThatRanAndFailed()
+    {
+        var ctx = new VevalExecutionContext("tr", null);
+        try { await ctx.TrackStepAsync<string>("format", "x", () => throw new InvalidOperationException("bug")); }
+        catch (InvalidOperationException) { }
+
+        (await TraceAssert.NoErrors().EvaluateAsync(ctx)).Should().Contain("format");
     }
 
     [Fact]
@@ -474,7 +639,7 @@ public class FaultInjectionTests
     [Fact]
     public async Task Scenario_FaultsApplyToTraceBackedItems_AndAreReported()
     {
-        var result = await TestSdk().RunScenarioAsync("travel", Agent(retries: 1), [TraceAssert.MaxAttempts("search_flights", 1)],
+        var result = await TestSdk().RunScenarioAsync("travel", Agent(retries: 1), [TraceAssert.MaxAttempts("search_flights", 2)],
             [new ScenarioItem { Name = "recovers", TraceId = "tr_faults" }],
             new ScenarioOptions { Faults = { ReplayFault.Timeout("search_flights").Times(1) } });
 

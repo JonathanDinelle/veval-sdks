@@ -12,6 +12,12 @@ def _is_injected_fault(step: Step) -> bool:
     return step.metadata.get("_source") == "fault"
 
 
+def _is_served_error(step: Step) -> bool:
+    """Whether replay served this step's error rather than the step running and failing: an injected fault, or a
+    recorded failure replayed. Both are inputs the test scripted, not failures of the code under test."""
+    return step.status == "error" and step.metadata.get("_source") in ("fault", "replay")
+
+
 class ITraceAssertion:
     async def evaluate_async(self, ctx: VevalExecutionContext) -> Optional[str]:
         raise NotImplementedError
@@ -36,12 +42,13 @@ class TraceAssert:
 
     @staticmethod
     def max_attempts(step_name: str, max: int) -> ITraceAssertion:
-        """Fails when the step was called more than max times after its first failed call: an error, or an injected
-        fault (ReplayOptions.faults), malformed outputs included. With a fault that fails the first call,
-        max_attempts("search", 2) allows two retries. A step that never failed fails the assertion, since there were
-        no attempts to count."""
-        if max < 0:
-            raise ValueError("max_attempts can't be negative.")
+        """Fails when the step was attempted more than max times in total, counting its first failed call (an error,
+        or an injected fault from ReplayOptions.faults, malformed outputs included) and every later call with the same
+        input, compared as replay matches recordings (key order and the step's ignore_input_fields aside). Calls with
+        other inputs are separate calls, not retries. max_attempts("search", 2) allows the failed call and one retry.
+        A step that never failed fails the assertion, since there were no attempts to count."""
+        if max < 1:
+            raise ValueError("max_attempts counts the failed call, so it is at least 1.")
 
         class _Assertion(ITraceAssertion):
             async def evaluate_async(self, ctx: VevalExecutionContext) -> Optional[str]:
@@ -51,17 +58,19 @@ class TraceAssert:
                 if first_failure is None:
                     return (f"MaxAttempts: '{step_name}' was never called" if not calls else
                             f"MaxAttempts: '{step_name}' never failed in {len(calls)} call(s), so there were no attempts to count")
-                attempts = len(calls) - first_failure - 1
-                return (f"MaxAttempts: expected at most {max} call(s) of '{step_name}' after its first failure, got {attempts}"
-                        if attempts > max else None)
+                key = ctx._attempt_key(step_name, calls[first_failure].input)
+                attempts = sum(1 for s in calls[first_failure:] if ctx._attempt_key(step_name, s.input) == key)
+                return (f"MaxAttempts: expected at most {max} attempt(s) of '{step_name}' (its first failed call and "
+                        f"retries with the same input), got {attempts}" if attempts > max else None)
         return _Assertion()
 
     @staticmethod
     def no_errors() -> ITraceAssertion:
         class _Assertion(ITraceAssertion):
             async def evaluate_async(self, ctx: VevalExecutionContext) -> Optional[str]:
-                # An injected fault is the test's doing, not the agent's.
-                errors = [s.name for s in _flatten_steps(ctx.steps) if s.status == "error" and not _is_injected_fault(s)]
+                # An error replay served (an injected fault, or a recorded failure replayed) is the test's input, not a
+                # failure of the code under test.
+                errors = [s.name for s in _flatten_steps(ctx.steps) if s.status == "error" and not _is_served_error(s)]
                 return f"NoErrors: found {len(errors)} step(s) with error status: {', '.join(errors)}" if errors else None
         return _Assertion()
 

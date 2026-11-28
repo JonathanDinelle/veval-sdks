@@ -11,10 +11,12 @@ public static class TraceAssert
     public static ITraceAssertion ToolCalled(string toolName) => new ToolCalledAssertion(toolName);
 
     /// <summary>
-    /// Fails when the step was called more than <paramref name="max"/> times after its first failed call: an error,
-    /// or an injected fault (<see cref="ReplayOptions.Faults"/>), malformed outputs included. With a fault that fails
-    /// the first call, <c>MaxAttempts("search", 2)</c> allows two retries. A step that never failed fails the assertion,
-    /// since there were no attempts to count.
+    /// Fails when the step was attempted more than <paramref name="max"/> times in total, counting its first failed
+    /// call (an error, or an injected fault from <see cref="ReplayOptions.Faults"/>, malformed outputs included) and
+    /// every later call with the same input, compared as replay matches recordings (key order and the step's
+    /// <see cref="ReplayStepRule.IgnoreInputFields"/> aside). Calls with other inputs are separate calls, not retries.
+    /// <c>MaxAttempts("search", 2)</c> allows the failed call and one retry. A step that never failed fails the
+    /// assertion, since there were no attempts to count.
     /// </summary>
     public static ITraceAssertion MaxAttempts(string stepName, int max) => new MaxAttemptsAssertion(stepName, max);
 
@@ -73,8 +75,9 @@ public static class TraceAssert
             var errors = new List<string>();
             foreach (var s in steps)
             {
-                // An injected fault is the test's doing, not the agent's.
-                if (s.Status == "error" && !Internal.Faults.IsInjected(s))
+                // An error replay served (an injected fault, or a recorded failure replayed) is the test's input, not a
+                // failure of the code under test.
+                if (s.Status == "error" && !Internal.Faults.IsServedError(s))
                     errors.Add(s.Name);
                 errors.AddRange(FindErrors(s.Children));
             }
@@ -185,7 +188,7 @@ public static class TraceAssert
 
         public MaxAttemptsAssertion(string stepName, int max)
         {
-            if (max < 0) throw new ArgumentOutOfRangeException(nameof(max), max, "MaxAttempts can't be negative.");
+            if (max < 1) throw new ArgumentOutOfRangeException(nameof(max), max, "MaxAttempts counts the failed call, so it is at least 1.");
             _stepName = stepName;
             _max = max;
         }
@@ -198,9 +201,11 @@ public static class TraceAssert
                 return Task.FromResult<string?>(calls.Count == 0
                     ? $"MaxAttempts: '{_stepName}' was never called"
                     : $"MaxAttempts: '{_stepName}' never failed in {calls.Count} call(s), so there were no attempts to count");
-            var attempts = calls.Count - firstFailure - 1;
+            var key = ctx.AttemptKey(_stepName, calls[firstFailure].Input);
+            var attempts = calls.Skip(firstFailure).Count(s => ctx.AttemptKey(_stepName, s.Input) == key);
             return Task.FromResult(attempts > _max
-                ? $"MaxAttempts: expected at most {_max} call(s) of '{_stepName}' after its first failure, got {attempts}"
+                ? $"MaxAttempts: expected at most {_max} attempt(s) of '{_stepName}' (its first failed call and retries " +
+                  $"with the same input), got {attempts}"
                 : null);
         }
 

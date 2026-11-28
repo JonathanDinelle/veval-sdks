@@ -156,17 +156,17 @@ var result = await veval.ReplayAsync(trace, agent.ExecuteAsync, new ReplayOption
 });
 ```
 
-A step that failed in the recorded run fails again in the replay (`RecordedStepException`, with the recorded error message), so a recorded retry replays as it happened. A fault that never fires fails the replay, and `result.Faults` says how many times each fired. After a fault, a mocked replay serves only calls that still match their recording; any other call stops it as inconclusive (`ReplayStopReason.AfterFault`). `ReplayFault.Returns(step, value)` serves a value of your choice. A fault replaces the whole step, so it tests code around the step; if your retry catches your client's exception type, inject that type with `ReplayFault.Throw`. Scenarios take faults too: `ScenarioOptions.Faults` and `ScenarioItem.Faults`.
+A step that failed in the recorded run fails again in the replay (`RecordedStepException`, with the recorded error message, `RecordedErrorType` and `RecordedStatusCode`), so a recorded retry replays as it happened; `NoErrors` ignores it. Fault builders (`Times`, `OnCall`, `WhenInput`) return a new fault. A fault that never fires fails the replay, and `result.Faults` says how many times each fired. After a fault, a mocked replay serves only calls that still match their recording; any other call stops it as inconclusive (`ReplayStopReason.AfterFault`). `ReplayFault.Returns(step, value)` serves a value of your choice. A fault replaces the whole step, so it tests code around the step; if your retry catches your client's exception type, inject that type with `ReplayFault.Throw`. Scenarios take faults too: `ScenarioOptions.Faults` and `ScenarioItem.Faults`.
 
 ### Built-in Assertions
 
 | Assertion | Description |
 |-----------|-------------|
-| `TraceAssert.NoErrors()` | No step has error status (injected faults aside) |
+| `TraceAssert.NoErrors()` | No step that ran has error status (errors replay served, injected or recorded, aside) |
 | `TraceAssert.MaxSteps(n)` | Total step count <= n |
 | `TraceAssert.StepExists("name")` | A step with this name exists |
 | `TraceAssert.ToolCalled("name")` | A step of type `tool` with this name exists |
-| `TraceAssert.MaxAttempts("name", n)` | At most n calls of the step after its first failure (an error or an injected fault) |
+| `TraceAssert.MaxAttempts("name", n)` | At most n attempts of the step in total: its first failure (an error or an injected fault) and later calls with the same input |
 | `TraceAssert.MaxCost(decimal)` | Total cost across all steps <= threshold |
 | `TraceAssert.MaxDuration(ms)` | Total duration across all steps <= threshold |
 | `TraceAssert.OutputContains("text")` | At least one step output contains the text |

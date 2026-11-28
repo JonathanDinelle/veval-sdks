@@ -92,15 +92,31 @@ class ReplayStoppedError(Exception):
 
 class RecordedStepError(Exception):
     """Raised from a step when replay serves a recording of that step that failed in the recorded run, so the agent's
-    retry or fallback runs as it did then. It carries the recorded error message, not the original exception's class:
-    code that only catches a specific exception type won't catch it."""
+    retry or fallback runs as it did then. It is not the original exception's class, so code that only catches a
+    specific exception type won't catch it; it carries what the recording kept about the failure instead: the message,
+    the exception's class name (recorded_error_type) and its HTTP status (recorded_status), so a retry policy can
+    classify it. To raise a real exception type at a step, use ReplayFault.throw."""
 
-    def __init__(self, step_name: str, recorded_error: Optional[str]):
+    def __init__(self, step_name: str, recorded_error: Optional[str], recorded_error_type: Optional[str] = None,
+                 recorded_status: Optional[int] = None):
+        if recorded_error_type and recorded_status is not None:
+            cause = f" with {recorded_error_type} (HTTP {recorded_status})"
+        elif recorded_error_type:
+            cause = f" with {recorded_error_type}"
+        elif recorded_status is not None:
+            cause = f" with HTTP {recorded_status}"
+        else:
+            cause = ""
         super().__init__(
-            f"Step '{step_name}' failed in the recorded run: {recorded_error or 'no error message recorded'}")
+            f"Step '{step_name}' failed in the recorded run{cause}: {recorded_error or 'no error message recorded'}")
         self.step_name = step_name
         # The error the recorded step failed with, or None when the recording didn't keep one.
         self.recorded_error = recorded_error
+        # The class name of the exception the recorded step failed with, e.g. "RateLimitError"; None for a trace
+        # recorded before SDKs kept it.
+        self.recorded_error_type = recorded_error_type
+        # The HTTP status the recorded failure carried (e.g. 429 or 503), or None when it carried none.
+        self.recorded_status = recorded_status
 
 
 @dataclass(frozen=True)

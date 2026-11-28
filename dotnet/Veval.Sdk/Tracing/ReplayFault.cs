@@ -23,13 +23,14 @@ public enum FaultKind
 public enum MalformedOutput
 {
     /// <summary>
-    /// The step's recorded output as JSON, cut in half: a string for a step that returns a string or an object.
-    /// Needs an unused recording of the step to cut.
+    /// The step's recorded output as JSON, cut in half (never inside a character): a string for a step that returns
+    /// a string or an object. Needs an unused recording of the step to cut.
     /// </summary>
     Truncated,
     /// <summary>
-    /// An empty value: <c>""</c> for a step whose output is text (it returns a string, or the recording holds text),
-    /// <c>null</c> (the type's default) otherwise.
+    /// The empty value of the recorded output's JSON type: <c>""</c>, <c>{}</c>, <c>[]</c>, <c>0</c>, <c>false</c>, or
+    /// null for a recorded null. Without a recording it comes from the step's return type: <c>""</c> for a string, an
+    /// empty collection, an object with no fields set, and null or the default otherwise.
     /// </summary>
     Empty,
 }
@@ -117,32 +118,40 @@ public sealed class ReplayFault
     public static ReplayFault Throw(string stepName, Func<Exception> exceptionFactory) =>
         new(stepName, FaultKind.Custom, factory: exceptionFactory ?? throw new ArgumentNullException(nameof(exceptionFactory)));
 
-    /// <summary>Fail only the first <paramref name="count"/> matching calls, then serve the recording again.</summary>
+    /// <summary>
+    /// A copy that fails only the first <paramref name="count"/> matching calls, then serves the recording again. Like
+    /// <see cref="OnCall"/> and <see cref="WhenInput"/>, it leaves this fault unchanged, so a fault can be a base for others.
+    /// </summary>
     public ReplayFault Times(int count)
     {
         if (count < 1) throw new ArgumentOutOfRangeException(nameof(count), count, "A fault fires at least once.");
-        Count = count;
-        return this;
+        var copy = Copy();
+        copy.Count = count;
+        return copy;
     }
 
-    /// <summary>Apply from the <paramref name="call"/>-th call of the step (1-based, retries included).</summary>
+    /// <summary>A copy that applies from the <paramref name="call"/>-th call of the step (1-based, retries included).</summary>
     public ReplayFault OnCall(int call)
     {
         if (call < 1) throw new ArgumentOutOfRangeException(nameof(call), call, "Calls are numbered from 1.");
-        FromCall = call;
-        return this;
+        var copy = Copy();
+        copy.FromCall = call;
+        return copy;
     }
 
     /// <summary>
-    /// Apply only to calls whose input equals this one, compared as replay matches recordings (key order and the
-    /// step's <see cref="ReplayStepRule.IgnoreInputFields"/> aside).
+    /// A copy that applies only to calls whose input equals this one, compared as replay matches recordings (key order
+    /// and the step's <see cref="ReplayStepRule.IgnoreInputFields"/> aside).
     /// </summary>
     public ReplayFault WhenInput(object? input)
     {
-        _input = input;
-        HasInput = true;
-        return this;
+        var copy = Copy();
+        copy._input = input;
+        copy.HasInput = true;
+        return copy;
     }
+
+    private ReplayFault Copy() => (ReplayFault)MemberwiseClone();
 
     /// <summary>A short label, e.g. <c>Timeout on 'search_flights'</c> or <c>HTTP 503 on 'book_hotel' (first 2 calls)</c>.</summary>
     public string Description

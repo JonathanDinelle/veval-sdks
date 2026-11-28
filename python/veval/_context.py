@@ -37,6 +37,47 @@ def _ignoring_key(value: Any, ignore_fields: tuple[str, ...]) -> str:
     return _input_key(value, set(ignore_fields))
 
 
+# Step metadata keys for the class name and HTTP status of the exception a step failed with.
+_ERROR_TYPE_KEY = "_error_type"
+_HTTP_STATUS_KEY = "_http_status"
+
+
+def _empty_of(output: Any) -> Any:
+    """The empty value of a recorded output's JSON type: "", {}, [], 0, False, or None for None or no recording."""
+    if isinstance(output, str):
+        return ""
+    if isinstance(output, bool):
+        return False
+    if isinstance(output, (int, float)):
+        return 0
+    if isinstance(output, dict):
+        return {}
+    if isinstance(output, (list, tuple)):
+        return []
+    return None
+
+
+def _http_status_of(ex: BaseException) -> Optional[int]:
+    """The HTTP status an exception carries: status_code or status, or its response's, as HTTP and API clients
+    (httpx, requests, anthropic, openai) set them."""
+    response = getattr(ex, "response", None)
+    for value in (getattr(ex, "status_code", None), getattr(ex, "status", None),
+                  getattr(response, "status_code", None), getattr(response, "status", None)):
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+            return value
+    return None
+
+
+def _record_failure(s: Step, ex: BaseException) -> None:
+    """Fails the step, keeping what replay needs to describe the failure later: the exception's class and HTTP
+    status."""
+    s.fail(str(ex))
+    s.metadata[_ERROR_TYPE_KEY] = type(ex).__name__
+    status = _http_status_of(ex)
+    if status is not None:
+        s.metadata[_HTTP_STATUS_KEY] = status
+
+
 def _one_line(value: Any) -> str:
     """An input as compact JSON for a message, as the C# and Node SDKs print it."""
     try:
@@ -113,7 +154,7 @@ class VevalExecutionContext:
             s.complete(result)
             return result
         except Exception as ex:
-            s.fail(str(ex))
+            _record_failure(s, ex)
             raise
 
     def track_step(
@@ -130,7 +171,7 @@ class VevalExecutionContext:
             s.complete(result)
             return result
         except Exception as ex:
-            s.fail(str(ex))
+            _record_failure(s, ex)
             raise
 
     def _start_step(self, name: str, input: Any, step_type: Optional[str]) -> tuple[Step, StepHandle]:
@@ -222,8 +263,17 @@ class VevalExecutionContext:
             failed.input = input
             failed.type = effective_type or "custom"
             failed.metadata["_source"] = "replay"
-            error = RecordedStepError(name, recorded.data.error)
+            meta = recorded.data.metadata or {}
+            error_type = meta.get(_ERROR_TYPE_KEY) if isinstance(meta.get(_ERROR_TYPE_KEY), str) else None
+            status = meta.get(_HTTP_STATUS_KEY)
+            status = status if isinstance(status, int) and not isinstance(status, bool) else None
+            error = RecordedStepError(name, recorded.data.error, error_type, status)
             failed.fail(str(error))
+            # Kept as recorded, so a snapshot of this replay describes the failure as the original run did.
+            if error_type is not None:
+                failed.metadata[_ERROR_TYPE_KEY] = error_type
+            if status is not None:
+                failed.metadata[_HTTP_STATUS_KEY] = status
             self._steps.append(failed)
             raise error
 
@@ -321,7 +371,7 @@ class VevalExecutionContext:
 
         if fault.kind not in (MALFORMED, RETURNS):
             exception = fault._create_exception()
-            s.fail(str(exception))
+            _record_failure(s, exception)
             raise exception
 
         try:
@@ -338,13 +388,13 @@ class VevalExecutionContext:
         recorded, _ = self._find_recording(name, input, rule)
         output = recorded.data.output if recorded is not None else None
         if fault.malformed_output == EMPTY:
-            return "" if isinstance(output, str) else None
+            return _empty_of(output)
         if recorded is None:
             raise RuntimeError(
                 f"Fault on '{name}': there is no unused recording of the step to truncate. "
                 "Give the value with ReplayFault.returns instead.")
         text = output if isinstance(output, str) else json.dumps(output, default=str, ensure_ascii=False, separators=(",", ":"))
-        return text[: len(text) // 2]
+        return text[: len(text) // 2]  # Python strings are code points, so the cut never splits a character.
 
     def _find_recording(
         self, name: str, input: Any, rule: Optional[ReplayStepRule] = None,
@@ -366,6 +416,14 @@ class VevalExecutionContext:
             actual = _ignoring_key(input, ignore)
             match = next((r for r in candidates if r.key_ignoring(ignore) == actual), None)
         return match or candidates[0], match is not None
+
+    def _attempt_key(self, name: str, input: Any) -> str:
+        """The key two calls of a step share when replay would match them to the same recording: the input with the
+        step's ignore_input_fields dropped, or one key for every call of a name-only step."""
+        rule = self._step_rules.get(name)
+        if rule is not None and rule.match_on_name_only:
+            return ""
+        return _ignoring_key(input, tuple(sorted(set(rule.ignore_input_fields))) if rule is not None else ())
 
     def _stops_on_divergence(self, rule: Optional[ReplayStepRule], recorded_type: Optional[str]) -> bool:
         """Whether a diverged call of this step stops a live replay: the step's rule decides, else its type."""
@@ -405,7 +463,9 @@ class VevalExecutionContext:
                 " Past the fault the agent took a path the recording doesn't cover (a fallback it never called, or a "
                 "call whose input now carries the error), so no recorded output can stand in for it. "
                 + ("Record a trace of this path." if self._live_model_steps
-                   else "Replay live to run model steps for real, or record a trace of this path.")
+                   else ("A mocked model step that receives the fault's error always stops here: its recorded reply "
+                         "answered a prompt without the error. " if recorded_type == "llm" else "")
+                   + "Replay live (live_model_steps) to run model steps for real, or record a trace of this path.")
             )
         where = f" after an injected fault ({fault.description})" if fault is not None else ""
         message = (
